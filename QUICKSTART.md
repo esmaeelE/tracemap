@@ -7,34 +7,36 @@
 
 ## Step-by-Step Installation
 
-### 1. Navigate to the Project Directory
+### Option A: uv (recommended)
 
 ```bash
-cd /Users/goutamadwant/Documents/OpenSource/PythonProjects/traceroute-map-tui
+# Install as a CLI tool
+uv tool install tracemap
+
+# Or run without installing
+uvx tracemap trace google.com
 ```
 
-### 2. Create and Activate Virtual Environment (Recommended)
+### Option B: pip
 
 ```bash
-# Create virtual environment
+pip install tracemap
+# Optional extras: pip install 'tracemap[all]'
+```
+
+### From source (development)
+
+```bash
+git clone https://github.com/adwantg/tracemap.git
+cd tracemap
+
+# with uv
+uv sync --extra dev
+
+# or with pip
 python -m venv .venv
-
-# Activate it
-# On macOS/Linux:
-source .venv/bin/activate
-
-# On Windows:
-# .venv\Scripts\activate
-```
-
-### 3. Install the Package in Development Mode
-
-```bash
-# Install with all dependencies
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e ".[all]"
-
-# Or minimal install (no GeoIP/ASN):
-# pip install -e .
 ```
 
 ### 4. Verify Installation

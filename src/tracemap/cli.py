@@ -22,6 +22,7 @@ from typing import Optional
 import typer
 from rich.console import Console
 
+from . import __version__
 from .geo import (
     CachingGeoLocator,
     EnhancedGeoLocator,
@@ -39,6 +40,26 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"tracemap {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        help="Show version and exit.",
+        callback=_version_callback,
+        is_eager=True,
+    ),
+) -> None:
+    """Traceroute visualization on an ASCII world map (TUI)."""
 
 
 def _pick_geolocator(
@@ -206,6 +227,9 @@ def trace(
     source_port: Optional[int] = typer.Option(
         None, "--source-port", help="Bind to specific source port"
     ),
+    open_map: bool = typer.Option(
+        False, "--open", help="Open the generated HTML map in your browser"
+    ),
 ) -> None:
     """
     Run traceroute and display hop information in a clean table.
@@ -227,6 +251,7 @@ def trace(
         console.print()
 
     # Apply profile settings if specified
+    prof = None
     if profile:
         from .profiles import get_profile
 
@@ -255,6 +280,10 @@ def trace(
     except ValueError:
         console.print(f"[red]Invalid protocol:[/red] {protocol}")
         console.print("Valid options: udp, tcp, icmp")
+        raise typer.Exit(code=1)
+
+    if max_hops <= 0 or probes <= 0 or timeout_s <= 0:
+        console.print("[red]Invalid options:[/red] --max-hops, --probes, and --timeout must be > 0")
         raise typer.Exit(code=1)
 
     geoloc = _pick_geolocator(geoip_mmdb, enable_asn=enable_asn, use_api=use_api)
@@ -288,10 +317,7 @@ def trace(
             # But based on the gap analysis, we are just hooking up the plumbing for now.
 
     # Determine if DNS should be used
-    resolve_hostnames = True
-    if profile:
-        prof = get_profile(profile)
-        resolve_hostnames = prof.use_dns
+    resolve_hostnames = prof.use_dns if prof else True
 
     cfg = TraceConfig(
         host=host,
@@ -305,11 +331,9 @@ def trace(
     )
 
     # Use ASCII map mode if requested, otherwise use clean table mode
-    trace_result = run_traceroute(cfg, geoloc, live_render=not no_live, render_map=show_map)
-
-    # Redact IPs if requested
-    if redact:
-        trace_result = _redact_trace(trace_result)
+    trace_result = run_traceroute(
+        cfg, geoloc, live_render=not no_live, render_map=show_map, redact=redact
+    )
 
     # Save JSON
     out.write_text(
@@ -322,11 +346,13 @@ def trace(
 
     # Auto-export HTML
     html_out = out.with_suffix(".html")
+    html_saved = False
     try:
         from .export.html import export_html
 
         export_html(trace_result, html_out)
         console.print(f"[green]✓[/green] Saved: {html_out}")
+        html_saved = True
     except Exception as e:
         console.print(f"[yellow]⚠[/yellow]  HTML export failed: {e}")
 
@@ -336,6 +362,18 @@ def trace(
     console.print(f"  → Interactive map: [cyan]open {html_out}[/cyan]")
     console.print(f"  → Terminal UI:     [cyan]tracemap tui {out}[/cyan]")
     console.print()
+
+    if open_map and html_saved:
+        import webbrowser
+
+        try:
+            opened = webbrowser.open(html_out.resolve().as_uri())
+        except Exception:
+            opened = False
+        if opened:
+            console.print("[green]✓[/green] Opened interactive map in browser")
+        else:
+            console.print(f"[yellow]⚠[/yellow] Could not auto-open browser. Open manually: {html_out}")
 
 
 @app.command()
@@ -638,6 +676,10 @@ def watch(
         console.print(f"[red]Invalid protocol:[/red] {protocol}")
         raise typer.Exit(code=1)
 
+    if interval <= 0 or max_hops <= 0 or (duration is not None and duration <= 0):
+        console.print("[red]Invalid options:[/red] --interval, --max-hops, and --duration must be > 0")
+        raise typer.Exit(code=1)
+
     # Setup geo locator
     geoloc = _pick_geolocator(geoip_mmdb, enable_asn=False, use_api=use_api)
 
@@ -653,30 +695,6 @@ def watch(
     # Run monitor
     monitor = TraceMonitor(host, cfg, geoloc, interval_seconds=interval)
     monitor.run(duration_seconds=duration)
-
-
-def _redact_trace(trace: TraceRun) -> TraceRun:
-    """
-    Redact IP addresses in a trace for privacy.
-
-    Replaces IPs with hashed versions while preserving geo info.
-    """
-    import hashlib
-
-    def redact_ip(ip: Optional[str]) -> Optional[str]:
-        if ip is None:
-            return None
-        h = hashlib.sha256(ip.encode()).hexdigest()[:12]
-        return f"[redacted:{h}]"
-
-    # Create a copy with redacted IPs
-    data = trace.model_dump(mode="json")
-
-    for hop in data.get("hops", []):
-        hop["ip"] = redact_ip(hop.get("ip"))
-        hop["hostname"] = None  # Remove hostnames too
-
-    return TraceRun.model_validate(data)
 
 
 if __name__ == "__main__":

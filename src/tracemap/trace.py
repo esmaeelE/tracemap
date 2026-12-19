@@ -282,11 +282,23 @@ def _parse_traceroute_output(
             yield hop
 
 
+def _redact_hop(hop: Hop) -> Hop:
+    """Redact IP/hostname in place for privacy."""
+    import hashlib
+
+    if hop.ip:
+        hop.ip = f"[redacted:{hashlib.sha256(hop.ip.encode()).hexdigest()[:12]}]"
+    if hop.hostname:
+        hop.hostname = None
+    return hop
+
+
 def run_traceroute(
     cfg: TraceConfig,
     geoloc: GeoLocator,
     live_render: bool = True,
     render_map: bool = False,
+    redact: bool = False,
 ) -> TraceRun:
     """
     Execute traceroute and return parsed results.
@@ -296,6 +308,7 @@ def run_traceroute(
         geoloc: GeoIP locator for resolving IP locations
         live_render: Whether to render live updates in terminal
         render_map: Whether to show ASCII map (deprecated, shows table by default)
+        redact: Redact IPs/hostnames before rendering and returning
 
     Returns:
         TraceRun with all hops and metadata
@@ -306,12 +319,24 @@ def run_traceroute(
         raise RuntimeError("traceroute not found")
 
     # Resolve host to get IP
-    resolved_ip, addr_family = resolve_host(cfg.host)
+    resolved_ip, _addr_family = resolve_host(cfg.host)
+    host_val = cfg.host
+    if redact:
+        import hashlib
+        import ipaddress
+
+        if resolved_ip:
+            resolved_ip = f"[redacted:{hashlib.sha256(resolved_ip.encode()).hexdigest()[:12]}]"
+        try:
+            ipaddress.ip_address(cfg.host)
+            host_val = f"[redacted:{hashlib.sha256(cfg.host.encode()).hexdigest()[:12]}]"
+        except ValueError:
+            pass
 
     cmd = _build_cmd(cfg, binary)
 
     meta = TraceMeta(
-        host=cfg.host,
+        host=host_val,
         resolved_ip=resolved_ip if resolved_ip != cfg.host else None,
         max_hops=cfg.max_hops,
         probes=cfg.probes,
@@ -322,8 +347,8 @@ def run_traceroute(
     trace = TraceRun(meta=meta, hops=[])
 
     console.print()
-    console.print(f"[bold cyan]Tracing to {cfg.host}...[/bold cyan]")
-    if resolved_ip:
+    console.print(f"[bold cyan]Tracing to {host_val}...[/bold cyan]")
+    if resolved_ip and resolved_ip != cfg.host and resolved_ip != host_val:
         console.print(f"[dim]Resolved to {resolved_ip}[/dim]")
     console.print()
 
@@ -336,37 +361,71 @@ def run_traceroute(
         for line in proc.stdout:
             yield line
 
-    if live_render:
-        # Render frame based on mode (map or table)
-        if render_map:
-            # Deprecated: ASCII map mode
-            with Live(render_frame(trace), refresh_per_second=8, console=console) as live:
-                for hop in _parse_traceroute_output(line_generator(), cfg.probes):
-                    # Resolve geo for responding hops
-                    if hop.ip and not hop.is_private:
-                        hop.geo = geoloc.locate(hop.ip)
+    consecutive_timeouts = 0
+    seen_response = False
 
-                    trace.hops.append(hop)
-                    live.update(render_frame(trace))
+    def _stop_after_trailing_timeouts(hop: Hop) -> bool:
+        nonlocal consecutive_timeouts, seen_response
+        if hop.is_timeout:
+            consecutive_timeouts += 1
         else:
-            # Default: Clean table mode
-            from .render import _hop_table
+            consecutive_timeouts = 0
+            seen_response = True
+        return seen_response and consecutive_timeouts >= 3
 
-            with Live(_hop_table(trace), refresh_per_second=2, console=console) as live:
-                for hop in _parse_traceroute_output(line_generator(), cfg.probes):
-                    # Resolve geo for responding hops
-                    if hop.ip and not hop.is_private:
-                        hop.geo = geoloc.locate(hop.ip)
+    try:
+        if live_render:
+            # Render frame based on mode (map or table)
+            if render_map:
+                # Deprecated: ASCII map mode
+                with Live(render_frame(trace), refresh_per_second=8, console=console) as live:
+                    for hop in _parse_traceroute_output(line_generator(), cfg.probes):
+                        # Resolve geo for responding hops
+                        if hop.ip and not hop.is_private:
+                            hop.geo = geoloc.locate(hop.ip)
+                        if redact:
+                            _redact_hop(hop)
 
-                    trace.hops.append(hop)
-                    live.update(_hop_table(trace))
-    else:
-        for hop in _parse_traceroute_output(line_generator(), cfg.probes):
-            if hop.ip and not hop.is_private:
-                hop.geo = geoloc.locate(hop.ip)
-            trace.hops.append(hop)
+                        trace.hops.append(hop)
+                        live.update(render_frame(trace))
+                        if _stop_after_trailing_timeouts(hop):
+                            proc.terminate()
+                            break
+            else:
+                # Default: Clean table mode
+                from .render import _hop_table
 
-    proc.wait()
+                with Live(_hop_table(trace), refresh_per_second=2, console=console) as live:
+                    for hop in _parse_traceroute_output(line_generator(), cfg.probes):
+                        # Resolve geo for responding hops
+                        if hop.ip and not hop.is_private:
+                            hop.geo = geoloc.locate(hop.ip)
+                        if redact:
+                            _redact_hop(hop)
+
+                        trace.hops.append(hop)
+                        live.update(_hop_table(trace))
+                        if _stop_after_trailing_timeouts(hop):
+                            proc.terminate()
+                            break
+        else:
+            for hop in _parse_traceroute_output(line_generator(), cfg.probes):
+                if hop.ip and not hop.is_private:
+                    hop.geo = geoloc.locate(hop.ip)
+                if redact:
+                    _redact_hop(hop)
+                trace.hops.append(hop)
+                if _stop_after_trailing_timeouts(hop):
+                    proc.terminate()
+                    break
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+            proc.wait()
 
     # Update completion time
     meta.completed_at = datetime.now(timezone.utc)
